@@ -59,6 +59,15 @@ AUTH_BASENAME = os.path.join("CodeBuddyExtension", "Data", "Public", "auth", "wo
 #  JSON 结构与桌面端一致，签到/成长中心接口全部照常工作）
 CLI_AUTH_BASENAME = os.path.join("CodeBuddyExtension", "Data", "Public", "auth",
                                  "Tencent-Cloud.coding-copilot.info")
+# WorkBuddy AI 版（国际版）：凭据与国内版同构，文件名带 -ai 后缀、不写 auth.endpoint，
+# 用 auth.domain = "www.workbuddy.ai" 标明后端。加密信封须由写出它的那一版客户端
+# 自己的运行时解密（两版密钥不互通），运行时查找也按版本区分（上游 88lin 已实测）。
+AI_AUTH_BASENAME = os.path.join("CodeBuddyExtension", "Data", "Public", "auth",
+                                "workbuddy-desktop-ai.info")
+AI_DOMAIN = "www.workbuddy.ai"
+AI_ENDPOINT = "https://www.workbuddy.ai"
+EDITION_CN = "cn"
+EDITION_AI = "ai"
 
 # 伪 HTTP 码：区分"没拿到响应"的两种原因
 CODE_NO_NETWORK = -1   # 连不上/超时
@@ -238,6 +247,31 @@ def _valid_token(token):
             and re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token) is not None)
 
 
+def _session_edition(session):
+    """凭据属于哪一版客户端。只看 auth.domain 与显式 endpoint 的主机名，不解密、不联网。"""
+    auth = session.get("auth") if isinstance(session, dict) else None
+    if not isinstance(auth, dict):
+        return EDITION_CN
+    domain = auth.get("domain")
+    if isinstance(domain, str) and domain.casefold() == AI_DOMAIN:
+        return EDITION_AI
+    endpoint = auth.get("endpoint")
+    if isinstance(endpoint, str) and endpoint:
+        try:
+            if (urllib.parse.urlsplit(endpoint).hostname or "").casefold() == AI_DOMAIN:
+                return EDITION_AI
+        except ValueError:
+            pass
+    return EDITION_CN
+
+
+def session_endpoint(session):
+    """会话实际使用的服务地址：显式 endpoint 优先；缺省时按客户端版本取默认值。"""
+    auth = session.get("auth") or {}
+    default = AI_ENDPOINT if _session_edition(session) == EDITION_AI else DEFAULT_ENDPOINT
+    return (auth.get("endpoint") or default).rstrip("/")
+
+
 def _validate_session(session):
     if not isinstance(session, dict):
         raise AuthError("INVALID_FORMAT")
@@ -257,7 +291,7 @@ def _validate_session(session):
                 raise AuthError("INVALID_FORMAT")
     endpoint = session["auth"].get("endpoint")
     if endpoint in (None, ""):
-        endpoint = DEFAULT_ENDPOINT
+        endpoint = AI_ENDPOINT if _session_edition(session) == EDITION_AI else DEFAULT_ENDPOINT
     if not isinstance(endpoint, str) or re.search(r"[\s\x00-\x1f\x7f]", endpoint):
         raise AuthError("INVALID_FORMAT")
     try:
@@ -400,7 +434,12 @@ def _windows_registry_runtimes():
                 continue
 
 
-def find_workbuddy_runtime():
+def find_workbuddy_runtime(edition=EDITION_CN):
+    """找与凭据同版本的客户端运行时。WORKBUDDY_EXE 显式指定时始终优先。
+
+    国内版与 AI 版互不回退：另一版客户端解不开这份信封（只会得到 KEY_MISMATCH），
+    找不到时如实报告 RUNTIME_NOT_FOUND。macOS 的 AI 版运行时为 WorkBuddy AI.app。
+    """
     override = os.environ.get("WORKBUDDY_EXE")
     if override:
         path = os.path.abspath(os.path.expanduser(override))
@@ -409,14 +448,17 @@ def find_workbuddy_runtime():
         return path
     home = os.path.expanduser("~")
     candidates = []
+    folder, exe = ("WorkBuddyAI", "WorkBuddyAI.exe") if edition == EDITION_AI \
+        else ("WorkBuddy", "WorkBuddy.exe")
     if sys.platform == "win32":
         local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
-        candidates.append(os.path.join(local, "Programs", "WorkBuddy", "WorkBuddy.exe"))
+        candidates.append(os.path.join(local, "Programs", folder, exe))
         for name in ("ProgramFiles", "ProgramFiles(x86)"):
             if os.environ.get(name):
-                candidates.append(os.path.join(os.environ[name], "WorkBuddy", "WorkBuddy.exe"))
+                candidates.append(os.path.join(os.environ[name], folder, exe))
     elif sys.platform == "darwin":
-        candidates = [_mac_runtime(os.path.join(root, "WorkBuddy.app"))
+        bundle = "WorkBuddy AI.app" if edition == EDITION_AI else "WorkBuddy.app"
+        candidates = [_mac_runtime(os.path.join(root, bundle))
                       for root in ("/Applications", os.path.join(home, "Applications"))]
     for path in candidates:
         if path and os.path.isfile(path) and (os.name == "nt" or os.access(path, os.X_OK)):
@@ -520,7 +562,7 @@ def resolve_session(session):
     _validate_session(session)
     token = session["auth"]["accessToken"]
     if _token_format(token) != "plaintext":
-        token = _run_auth_helper(find_workbuddy_runtime(), {"operation": "decrypt", "value": token})["accessToken"]
+        token = _run_auth_helper(find_workbuddy_runtime(_session_edition(session)), {"operation": "decrypt", "value": token})["accessToken"]
     _sensitive_values.add(token)
     return dict(session, auth=dict(session["auth"], accessToken=token))
 
@@ -531,7 +573,7 @@ def run_doctor(session):
     out = {"result": "AUTH_READY", "credential_format": kind, "needs_attention": False,
            "report": "本地凭据格式有效；未验证服务端登录状态", "online_checked": False}
     if kind == "sym-v1":
-        runtime = find_workbuddy_runtime()
+        runtime = find_workbuddy_runtime(_session_edition(session))
         probe = _run_auth_helper(runtime, {"operation": "probe"})
         out.update(runtime=runtime, electron_version=probe["electron"],
                    report="已识别加密凭据，运行时具备解密能力；未提取密钥、未验证解密或服务端登录状态")
@@ -612,7 +654,9 @@ def find_auth_file():
     xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
     candidates = [
         os.path.join(local, AUTH_BASENAME),                                  # Windows 桌面端
+        os.path.join(local, AI_AUTH_BASENAME),                               # Windows 桌面端（AI 版）
         os.path.join(home, "Library", "Application Support", AUTH_BASENAME),  # macOS 桌面端
+        os.path.join(home, "Library", "Application Support", AI_AUTH_BASENAME),  # macOS 桌面端（AI 版）
         os.path.join(xdg_data, CLI_AUTH_BASENAME),                           # Linux CodeBuddy CLI
         os.path.join(home, ".config", AUTH_BASENAME),                        # Linux（旧猜测，保留）
         os.path.join(home, ".workbuddy", "auth", "workbuddy-desktop.info"),  # 兜底
@@ -1745,7 +1789,7 @@ def _run(action):
         emit(e.output(), action)
         return 1
 
-    endpoint = ((session.get("auth") or {}).get("endpoint") or DEFAULT_ENDPOINT).rstrip("/")
+    endpoint = session_endpoint(session)
 
     if action in ("auto", "silent"):
         code, out, _ = run_daily(headers, endpoint)
